@@ -1,0 +1,29 @@
+{
+  "name": "Fox subset of Roboflow 100 animals-ij5d2",
+  "original_author": "Dane Sprsiter; Roboflow 100 contributors",
+  "original_url": "https://universe.roboflow.com/roboflow-100/animals-ij5d2",
+  "download_url": "https://huggingface.co/datasets/Francesco/animals-ij5d2",
+  "revision": "b1490a11c0bed13ed720730e3666625400f31c85",
+  "license": "CC BY 4.0",
+  "license_url": "https://creativecommons.org/licenses/by/4.0/",
+  "archive_sha256": "dd7d78fe257d4788339fccdd6518c986f07924bf783791db2f59f0b86d09e302",
+  "annotation_source": "Existing Roboflow bounding boxes, converted from COCO to YOLO; not newly hand-annotated.",
+  "preparation": "Original splits preserved. All unique fox images retained; equal number of background images sampled with seed 42 within each split. Exact duplicates removed across splits. Other class boxes excluded; fox remapped from ID 5 to ID 0. Image bytes unchanged.",
+  "splits": {
+    "test": {
+      "fox_images": 8,
+      "boxes": 9,
+      "background": 8
+    },
+    "valid": {
+      "fox_images": 20,
+      "boxes": 21,
+      "background": 20
+    },
+    "train": {
+      "fox_images": 70,
+      "boxes": 79,
+      "background": 70
+    }
+  }
+}

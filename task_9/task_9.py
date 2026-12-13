@@ -10,15 +10,12 @@ os.environ.setdefault('YOLO_CONFIG_DIR', str(Path(__file__).resolve().parent / '
 import matplotlib.pyplot as plt
 import pandas as pd
 import tensorflow as tf
-import yaml
 from sklearn.metrics import (
     accuracy_score, classification_report,
     f1_score, precision_score, recall_score,
 )
-from sklearn.model_selection import train_test_split
 from ultralytics import YOLO
 
-project_dir = Path(__file__).resolve().parent.parent
 data_dir = Path(__file__).resolve().parent / 'data'
 class_names = ['Остальное', 'Кошка']
 image_size = (224, 224)
@@ -28,31 +25,15 @@ random_state = 42
 
 
 def prepare_data():
-    rows = []
-    for folder, label in [('cats', 1), ('no_cats', 0)]:
-        for path in sorted((project_dir / folder).glob('*.jpg')):
-            rows.append({'filename': path.name, 'filepath': str(path),
-                         'folder': folder, 'label': label})
-    df = pd.DataFrame(rows)
-    train_df, temp_df = train_test_split(
-        df, test_size=0.30, stratify=df['label'], random_state=random_state,
-    )
-    val_df, test_df = train_test_split(
-        temp_df, test_size=0.50, stratify=temp_df['label'], random_state=random_state,
-    )
-    parts = {'train': train_df, 'validation': val_df, 'test': test_df}
-    for split, part in parts.items():
-        for row in part.itertuples():
-            folder = data_dir / 'dataset' / split / row.folder
-            folder.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(row.filepath, folder / row.filename)
-            if row.label == 1 and not (folder / Path(row.filename).with_suffix('.txt')).is_file():
-                raise FileNotFoundError(f'Нет разметки для {row.filename}')
+    parts = {}
+    for split in ('train', 'validation', 'test'):
+        rows = []
+        for folder, label in [('cats', 1), ('no_cats', 0)]:
+            for path in sorted((data_dir / 'dataset' / split / folder).glob('*.jpg')):
+                rows.append({'filepath': str(path), 'label': label})
+        part = pd.DataFrame(rows)
+        parts[split] = part
         print(f'{split}: {len(part)} изображений')
-    config = {'train': 'train', 'val': 'validation', 'test': 'test', 'names': ['cat']}
-    (data_dir / 'dataset/data.yaml').write_text(
-        yaml.safe_dump(config), encoding='utf-8',
-    )
     return parts
 
 
@@ -102,7 +83,6 @@ def train_classifiers(parts):
     val_ds = create_dataset(parts['validation'])
     test_ds = create_dataset(parts['test'])
 
-    # 1.2. Простая CNN, как в семинарском ноутбуке.
     cnn = tf.keras.Sequential([
         tf.keras.layers.Input(shape=(*image_size, 3)),
         tf.keras.layers.Rescaling(1. / 255),
@@ -120,7 +100,6 @@ def train_classifiers(parts):
     del cnn, train_ds, val_ds, test_ds
     tf.keras.backend.clear_session()
 
-    # 1.3. VGG16 с замороженной базой ImageNet и новой головой.
     tf.keras.utils.set_random_seed(random_state)
     base = tf.keras.applications.VGG16(
         weights='imagenet', include_top=False, input_shape=(*image_size, 3),
@@ -139,7 +118,6 @@ def train_classifiers(parts):
         labels=parts['train']['label'].to_numpy(),
     )
     vgg = tf.keras.Sequential([tf.keras.layers.Input(shape=(*image_size, 3)), extractor, head])
-    # На вход сохранённой VGG16 подаётся результат vgg16.preprocess_input.
     vgg.save(data_dir / 'models/vgg16.keras')
     results.append(evaluate_classifier(
         vgg, create_dataset(parts['test'], preprocess=True), parts['test'], 'VGG16',
@@ -149,64 +127,78 @@ def train_classifiers(parts):
 
 def save_yolo_predictions(model, paths, name, size):
     examples = []
+    rows = []
     for result in model.predict(
         source=[str(path) for path in paths], stream=True,
         conf=0.25, imgsz=size, device='cpu', verbose=False,
     ):
         if len(examples) < 6:
             examples.append((Path(result.path).name, result.plot()[..., ::-1]))
+        for box in result.boxes:
+            rows.append({'image': Path(result.path).name,
+                         'class': model.names[int(box.cls.item())],
+                         'confidence': float(box.conf.item())})
     fig, axes = plt.subplots(2, 3, figsize=(12, 8))
     for ax in axes.ravel():
         ax.axis('off')
     for ax, (filename, image) in zip(axes.ravel(), examples):
         ax.imshow(image)
-        ax.set_title(filename, fontsize=9)
+        ax.set_title(filename.split('_jpg.rf.')[0], fontsize=9)
     fig.tight_layout()
     fig.savefig(data_dir / f'{name}.png', dpi=150)
     plt.close(fig)
+    return pd.DataFrame(rows, columns=['image', 'class', 'confidence'])
 
 
 def train_yolo(parts):
-    # 1.4. Проверка предобученной YOLOv8 на тестовых изображениях.
     weights = data_dir / 'models/yolov8n.pt'
     pretrained = YOLO(str(weights))
     save_yolo_predictions(pretrained, parts['test']['filepath'], 'yolo_pretrained', 640)
 
-    # 1.5-1.7. Дообучение класса cat по подготовленной разметке.
-    # Этот класс выбран из-за ошибок исходной YOLO на изображениях кроликов.
-    # Изображения no_cats используются как фон без файлов разметки.
-    config = str(data_dir / 'dataset/data.yaml')
-    trained_weights = data_dir / 'models/yolo_finetuned.pt'
-    with tempfile.TemporaryDirectory(prefix='yolo_', dir=data_dir / 'models') as work_dir:
-        result = pretrained.train(
+    fox_dir = data_dir / 'fox_dataset'
+    fox_images = sorted((fox_dir / 'test/images').glob('fox_*.jpg'))
+    before = save_yolo_predictions(pretrained, fox_images, 'fox_before_finetuning', 320)
+    before.to_csv(data_dir / 'fox_before_predictions.csv', index=False, encoding='utf-8-sig')
+    print('Класс fox в исходной модели:', 'fox' in pretrained.names.values())
+    print('Предсказанные классы на лисах:', before['class'].value_counts().to_dict())
+
+    config = str(fox_dir / 'data.yaml')
+    trained_weights = data_dir / 'models/fox_finetuned.pt'
+    training_model = YOLO(str(weights))
+    with tempfile.TemporaryDirectory(prefix='fox_', dir=data_dir / 'models') as work_dir:
+        result = training_model.train(
             data=config, epochs=epochs, patience=10, imgsz=320, batch=8,
-            device='cpu', workers=0, seed=random_state, deterministic=True, amp=False,
+            device='cpu', workers=0, чseed=random_state, deterministic=True, amp=False,
+            optimizer='AdamW', lr0=0.0001, warmup_bias_lr=0.0,
             project=work_dir, name='train', plots=False,
         )
         shutil.copy2(Path(result.save_dir) / 'weights/best.pt', trained_weights)
 
-        # 1.8. Проверка дообученной модели на отложенной тестовой выборке.
         trained = YOLO(str(trained_weights))
         metrics = trained.val(data=config, split='test', imgsz=320, batch=8,
                               device='cpu', workers=0, plots=False,
                               project=work_dir, name='test')
     table = pd.DataFrame([{'mAP50': float(metrics.box.map50),
                            'mAP50-95': float(metrics.box.map)}])
-    save_yolo_predictions(trained, parts['test']['filepath'], 'yolo_after_finetuning', 320)
-    for cache in (data_dir / 'dataset').rglob('*.cache'):
-        cache.unlink()
+    after = save_yolo_predictions(trained, fox_images, 'fox_after_finetuning', 320)
+    after.to_csv(data_dir / 'fox_after_predictions.csv', index=False, encoding='utf-8-sig')
     return table
 
 
-def save_results(classification, detection):
+def save_results(classification, detection, parts):
     text = 'Задание 9. Базовая часть\n\n'
-    text += 'Выборки: train — 140, validation — 30, test — 30 изображений.\n'
-    text += 'Разметка: 111 кошек на 100 кадрах; 100 кадров без кошек.\n\n'
+    text += 'CNN/VGG, кошка / не кошка: ' + ', '.join(
+        f'{split}={len(part)}' for split, part in parts.items()
+    ) + '.\n'
     text += 'Precision, Recall и F1 рассчитаны для класса «Кошка».\n'
     text += classification.round(4).to_string(index=False) + '\n\n'
-    text += 'Дообученная YOLOv8, тестовая выборка:\n'
+    text += 'YOLOv8, класс fox (лиса), Roboflow 100:\n'
+    text += 'Выборки: ' + ', '.join(
+        f'{split}={len(list((data_dir / "fox_dataset" / split / "images").glob("*.jpg")))}'
+        for split in ('train', 'valid', 'test')
+    ) + '.\n'
     text += detection.round(4).to_string(index=False) + '\n\n'
-    text += 'Разметка выполнена локально: TXT рядом с изображениями кошек в dataset.\n'
+    text += 'Источник изображений и готовой разметки: fox_dataset/source.json.\n'
     (data_dir / 'results.txt').write_text(text, encoding='utf-8')
     print(text)
 
@@ -217,11 +209,10 @@ def main():
     tf.keras.utils.set_random_seed(random_state)
     tf.config.experimental.enable_op_determinism()
     (data_dir / 'models').mkdir(parents=True, exist_ok=True)
-    # 1.1. Разделение исходных изображений в соотношении 70/15/15.
     parts = prepare_data()
     classification = train_classifiers(parts)
     detection = train_yolo(parts)
-    save_results(classification, detection)
+    save_results(classification, detection, parts)
 
 
 if __name__ == '__main__':
